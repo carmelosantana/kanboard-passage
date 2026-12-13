@@ -2,6 +2,7 @@
 namespace Kanboard\Plugin\Passage\Test;
 
 use JsonRPC\Exception\AccessDeniedException;
+use Kanboard\Core\Plugin\SchemaHandler;
 use Kanboard\Core\Security\Role;
 use Kanboard\Plugin\Passage\Plugin;
 use KanboardTests\units\Base;
@@ -277,6 +278,58 @@ final class TripsTest extends Base
 
         $this->user('outsider');
         self::assertSame([], $this->trips->search('atlantic', null, 10)['entries']);
+    }
+
+    public function testSearchFoldsCaseBeyondAscii(): void
+    {
+        $trip = $this->trip(['title' => 'ÉVORA weekend']);
+        $this->leg($trip, ['title' => '', 'origin' => 'Óbidos', 'destination' => 'ŁÓDŹ']);
+        foreach (['évora', 'ÉVORA', 'Évora', 'óbidos', 'łódź', 'ÓBIDOS'] as $term) {
+            self::assertSame([$trip], array_column($this->trips->search($term, null, 10)['entries'], 'id'), $term);
+        }
+        self::assertSame([], $this->trips->search("óbidos\nłódź", null, 10)['entries'], 'fields never run together');
+
+        // An edit refreshes the folded text.
+        $this->trips->change($this->p, $trip, 'edit', (int)$this->row('passage_trips', $trip)['revision'],
+            ['title' => 'Ålesund', 'note' => '']);
+        self::assertSame([], $this->trips->search('évora', null, 10)['entries']);
+        self::assertSame([$trip], array_column($this->trips->search('ålesund', null, 10)['entries'], 'id'));
+    }
+
+    public function testUpgradeFillsTheSearchTextOfExistingRows(): void
+    {
+        $trip = $this->trip(['title' => 'ÉVORA weekend']);
+        $leg = $this->leg($trip, ['title' => 'Comboio', 'origin' => 'Óbidos', 'destination' => 'Faro']);
+        $pdo = $this->container['db']->getConnection();
+        foreach (['passage_trips', 'passage_segments'] as $table) {
+            $pdo->exec("ALTER TABLE $table DROP COLUMN search_text");
+        }
+        $this->container['db']->table('plugin_schema_versions')->eq('plugin', 'passage')->update(['version' => 1]);
+        (new SchemaHandler($this->container))->loadSchema('Passage');
+        self::assertSame(2, (new SchemaHandler($this->container))->getSchemaVersion('Passage'));
+        self::assertSame('évora weekend', $this->row('passage_trips', $trip)['search_text']);
+        self::assertSame("comboio\nóbidos\nfaro", $this->row('passage_segments', $leg)['search_text']);
+        self::assertSame([$trip], array_column($this->trips->search('ÓBIDOS', null, 10)['entries'], 'id'));
+    }
+
+    public function testJsonRpcDispatchReachesOnlyTheTwoReads(): void
+    {
+        $handler = $this->container['api']->getProcedureHandler();
+        foreach (['id', 'trips', '__construct'] as $name) {
+            try {
+                $handler->executeProcedure($name, ['123']);
+                self::fail($name.' was callable over JSON-RPC');
+            } catch (\BadFunctionCallException) {
+                self::assertTrue(true);
+            }
+        }
+        $trip = $this->trip();
+        $list = $handler->executeProcedure('getProjectTrips', ['project_id' => $this->p, 'status' => 'upcoming']);
+        self::assertSame($trip, $list['trips'][0]['id']);
+        self::assertSame($trip, $handler->executeProcedure('getTripSegments', [$trip])['trip']['id']);
+        $this->container['api']->global = true;
+        $this->expectException(AccessDeniedException::class);
+        $handler->executeProcedure('getTripSegments', [$trip]);
     }
 
     public function testRpcMirrorsThePages(): void

@@ -9,6 +9,9 @@ use Pimple\Container;
 /** Read-only JSON-RPC methods with the same visibility as Passage's pages. */
 final class Procedure
 {
+    /** The only methods JSON-RPC may call. */
+    public const METHODS = ['getProjectTrips', 'getTripSegments'];
+
     public function __construct(private Container $container) {}
 
     private function trips(): Trips

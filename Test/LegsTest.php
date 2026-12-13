@@ -197,7 +197,8 @@ final class LegsTest extends Base
         $task = $this->tasks()[0];
         $row = $this->row('passage_segments', $leg);
         self::assertSame((int)$task['id'], (int)$row['task_id']);
-        self::assertSame($row['task_ref'], $task['reference']);
+        self::assertNull($row['task_ref'], 'the reference is cleared once linked');
+        self::assertMatchesRegularExpression('/^passage-\\d{10}-[0-9a-f]{32}$/D', $task['reference']);
         self::assertSame((int)$row['starts_at'], (int)$task['date_due']);
         self::assertSame($this->p, (int)$task['project_id']);
         self::assertSame((int)$this->container['columnModel']->getFirstColumnId($this->p), (int)$task['column_id']);
@@ -271,7 +272,7 @@ final class LegsTest extends Base
         self::assertCount(1, $this->tasks());
     }
 
-    public function testRewrittenReferenceThenThrowLinksTheSavedTask(): void
+    public function testRewrittenReferenceThenThrowLeavesTheStopUnlinkedWithAWarning(): void
     {
         $this->container['hook']->on('model:task:creation:prepare', function (array &$values) {
             $values['reference'] = 'rewritten';
@@ -281,10 +282,151 @@ final class LegsTest extends Base
         });
         $trip = $this->trip();
         $leg = $this->leg($trip);
-        $this->act($trip, $leg, 'task');
-        self::assertTrue($this->act($trip, $leg, 'task'));
+        self::assertFalse($this->act($trip, $leg, 'task', [], null, $errors));
+        self::assertStringContainsString('interrupted', $errors['form']);
+        self::assertStringContainsString('link', $errors['form'], 'the message points to linking by number');
+        self::assertCount(1, $this->tasks(), 'the saved task stays on the board');
+        $row = $this->row('passage_segments', $leg);
+        self::assertNull($row['task_id'], 'nothing is guessed by title or creator');
+        self::assertNull($row['task_ref'], 'the reference is released');
+        $task = (int)$this->tasks()[0]['id'];
+        self::assertTrue($this->act($trip, $leg, 'link', ['task' => '#'.$task], 0));
+        self::assertSame($task, (int)$this->row('passage_segments', $leg)['task_id']);
+        self::assertTrue($this->act($trip, $leg, 'task'), 'a linked stop answers a create with its task');
         self::assertCount(1, $this->tasks());
-        self::assertSame((int)$this->tasks()[0]['id'], (int)$this->row('passage_segments', $leg)['task_id']);
+    }
+
+    public function testInterruptedCreateNeverAdoptsAnotherStopsTask(): void
+    {
+        $trip = $this->trip();
+        $a = $this->leg($trip, ['kind' => 'car', 'title' => 'Airport taxi']);
+        $b = $this->leg($trip, ['kind' => 'car', 'title' => 'Airport taxi', 'start_date' => '2031-07-28', 'end_date' => '2031-07-28']);
+        $state = 'first';
+        $this->container['hook']->on('model:task:creation:prepare', function () use (&$state, $trip, $b) {
+            if ($state === 'first') {
+                // Another tab creates B's task, with the same title, while A's create runs; then A's insert fails.
+                $state = 'nested';
+                self::assertTrue($this->act($trip, $b, 'task'));
+                $state = 'done';
+                throw new \RuntimeException('database is locked');
+            }
+        });
+        self::assertFalse($this->act($trip, $a, 'task', [], null, $errors));
+        self::assertStringContainsString('interrupted', $errors['form']);
+        self::assertCount(1, $this->tasks());
+        $task = (int)$this->tasks()[0]['id'];
+        self::assertSame($task, (int)$this->row('passage_segments', $b)['task_id']);
+        $rowA = $this->row('passage_segments', $a);
+        self::assertSame([null, null], [$rowA['task_id'], $rowA['task_ref']], 'A stays unlinked and can try again');
+        $this->container['taskStatusModel']->close($task);
+        self::assertSame('needed', $this->view($trip)['legs'][$a]['state'], 'closing B\'s task does not settle A');
+        self::assertTrue($this->act($trip, $a, 'task'));
+        self::assertCount(2, $this->tasks());
+    }
+
+    public function testASecondCreateWhileOneIsInFlightWaits(): void
+    {
+        $trip = $this->trip();
+        $leg = $this->leg($trip);
+        $once = true;
+        $second = null;
+        $secondErrors = [];
+        $this->container['hook']->on('model:task:creation:prepare', function () use (&$once, &$second, &$secondErrors, $trip, $leg) {
+            if ($once) {
+                $once = false;
+                // Someone loads the trip during a slow listener: no task yet, so Create task shows with the new revision.
+                $view = $this->trips->trip($this->p, $trip);
+                self::assertNull($view['legs'][$leg]['task']);
+                $second = $this->act($trip, $leg, 'task', [], $view['legs'][$leg]['revision'], $secondErrors);
+            }
+        });
+        self::assertTrue($this->act($trip, $leg, 'task'));
+        self::assertFalse($second);
+        self::assertStringContainsString('still creating', $secondErrors['form']);
+        self::assertCount(1, $this->tasks());
+        $row = $this->row('passage_segments', $leg);
+        self::assertSame((int)$this->tasks()[0]['id'], (int)$row['task_id']);
+        self::assertNull($row['task_ref']);
+    }
+
+    public function testALinkLostWhileCreatingNamesTheNewTask(): void
+    {
+        $trip = $this->trip();
+        $leg = $this->leg($trip);
+        $chosen = $this->container['taskCreationModel']->create(['project_id' => $this->p, 'title' => 'Booked by phone']);
+        $once = true;
+        $this->container['hook']->on('model:task:creation:prepare', function () use (&$once, $trip, $leg, $chosen) {
+            if ($once) {
+                $once = false;
+                self::assertTrue($this->act($trip, $leg, 'link', ['task' => (string)$chosen], 0));
+            }
+        });
+        self::assertFalse($this->act($trip, $leg, 'task', [], null, $errors));
+        $created = (int)$this->tasks()[1]['id'];
+        self::assertStringContainsString('#'.$created, $errors['form']);
+        self::assertSame($chosen, (int)$this->row('passage_segments', $leg)['task_id'], 'the explicit link wins');
+        self::assertCount(2, $this->tasks(), 'Passage never deletes the task it made');
+    }
+
+    public function testAnInterruptedClaimWaitsThenRecoversAfterTenMinutes(): void
+    {
+        $trip = $this->trip();
+        $leg = $this->leg($trip);
+        $db = $this->container['db'];
+        $db->table('passage_segments')->eq('id', $leg)->update(['task_ref' => 'passage-'.(self::NOW - 60).'-'.str_repeat('a', 32)]);
+        self::assertFalse($this->act($trip, $leg, 'task', [], null, $errors));
+        self::assertStringContainsString('still creating', $errors['form']);
+        self::assertFalse($this->act($trip, $leg, 'unlink', [], 0, $errors));
+        self::assertStringContainsString('still creating', $errors['form']);
+        self::assertCount(0, $this->tasks());
+
+        $this->trips->now = self::NOW + 600;
+        self::assertTrue($this->act($trip, $leg, 'task'), 'a reference older than ten minutes is abandoned');
+        self::assertCount(1, $this->tasks());
+        $row = $this->row('passage_segments', $leg);
+        self::assertSame((int)$this->tasks()[0]['id'], (int)$row['task_id']);
+        self::assertNull($row['task_ref']);
+
+        // Cut off after Kanboard saved the task but before the link: the reference finds it, at any age.
+        $other = $this->leg($trip, ['start_date' => '2031-07-20', 'end_date' => '2031-07-20']);
+        $reference = 'passage-'.(self::NOW + 590).'-'.str_repeat('b', 32);
+        $saved = $this->container['taskCreationModel']->create(['project_id' => $this->p, 'title' => 'Saved', 'reference' => $reference]);
+        $db->table('passage_segments')->eq('id', $other)->update(['task_ref' => $reference]);
+        self::assertSame($saved, $this->view($trip)['legs'][$other]['task']['id']);
+        self::assertTrue($this->act($trip, $other, 'task'));
+        $row = $this->row('passage_segments', $other);
+        self::assertSame([$saved, null], [(int)$row['task_id'], $row['task_ref']]);
+        self::assertCount(2, $this->tasks());
+    }
+
+    public function testACopyOfALinkedTaskIsNeverTakenForIt(): void
+    {
+        $trip = $this->trip();
+        $leg = $this->leg($trip);
+        self::assertTrue($this->act($trip, $leg, 'task'));
+        $original = (int)$this->tasks()[0]['id'];
+        self::assertNull($this->row('passage_segments', $leg)['task_ref'], 'the reference is cleared once linked');
+        $copy = (int)$this->container['taskDuplicationModel']->duplicate($original);
+        $this->container['taskModel']->remove($original);
+        self::assertNull($this->view($trip)['legs'][$leg]['task']);
+        $this->container['taskStatusModel']->close($copy);
+        self::assertSame('needed', $this->view($trip)['legs'][$leg]['state']);
+        self::assertTrue($this->act($trip, $leg, 'task'));
+        self::assertNotSame($copy, (int)$this->row('passage_segments', $leg)['task_id']);
+    }
+
+    public function testAStopInARenamedZoneStillEdits(): void
+    {
+        $zone = ClockTest::renamedZone();
+        $trip = $this->trip();
+        $leg = $this->leg($trip);
+        $this->container['db']->table('passage_segments')->eq('id', $leg)->update(['start_zone' => $zone, 'end_zone' => $zone]);
+        $values = $this->legs->leg($this->p, $trip, $leg)['values'];
+        self::assertSame($zone, $values['start_zone']);
+        self::assertNotSame('UTC', \Kanboard\Plugin\Passage\Model\Clock::local((int)$this->row('passage_segments', $leg)['starts_at'], $zone)['abbr']);
+        self::assertTrue($this->act($trip, $leg, 'edit', ['title' => 'Renamed zone'] + $values, null, $errors), json_encode($errors));
+        $row = $this->row('passage_segments', $leg);
+        self::assertSame(['Renamed zone', $zone], [$row['title'], $row['start_zone']]);
     }
 
     public function testListenerRollbackLeavesNoTaskAndARetryWorks(): void

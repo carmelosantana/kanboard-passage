@@ -10,8 +10,9 @@ final class Clock
     public const MAX_SPAN = 60 * 86400;
 
     private static ?array $zones = null;
+    private static ?array $known = null;
 
-    /** Lowercase identifier => canonical IANA name. */
+    /** Lowercase identifier => canonical IANA name, for the zone list people pick from. */
     public static function zones(): array
     {
         if (self::$zones === null) {
@@ -24,16 +25,34 @@ final class Clock
         return self::$zones;
     }
 
-    /** The canonical IANA name, or null when the text is not one. */
+    /**
+     * The canonical IANA name, or null when the text is not one. Names PHP keeps only for compatibility, such as a
+     * renamed city a stop was saved with, are accepted too, so an older stop can still be edited.
+     */
     public static function zoneName(mixed $text): ?string
     {
-        return is_string($text) ? (self::zones()[strtolower(trim($text))] ?? null) : null;
+        if (!is_string($text)) {
+            return null;
+        }
+        if (self::$known === null) {
+            self::$known = self::zones();
+            foreach (DateTimeZone::listIdentifiers(DateTimeZone::ALL_WITH_BC) as $name) {
+                self::$known[strtolower($name)] ??= $name;
+            }
+        }
+        return self::$known[strtolower(trim($text))] ?? null;
     }
 
-    /** A usable zone for display: the named one, or UTC. */
+    /** The stored zone for display, as saved; UTC only when this PHP cannot load it at all. */
     public static function zone(string $name): DateTimeZone
     {
-        return new DateTimeZone(self::zoneName($name) ?? 'UTC');
+        if (trim($name) !== '') {
+            try {
+                return new DateTimeZone($name);
+            } catch (\Exception) {
+            }
+        }
+        return new DateTimeZone('UTC');
     }
 
     /**
@@ -67,8 +86,9 @@ final class Clock
             return null;
         }
         $ts = $local->getTimestamp();
-        // PHP resolves a repeated wall time to the later instant; travellers mean the first.
-        foreach ([3600, 1800] as $shift) {
+        // PHP resolves a repeated wall time to the later instant; travellers mean the first. Clocks go back by up to
+        // two hours (Antarctica/Troll) or by half an hour (Australia/Lord_Howe); the largest match is the first.
+        foreach ([7200, 5400, 3600, 1800] as $shift) {
             if ((new DateTimeImmutable('@'.($ts - $shift)))->setTimezone($tz)->format('Y-m-d H:i') === $date.' '.$time) {
                 $ts -= $shift;
                 break;
@@ -154,29 +174,27 @@ final class Clock
 
     /**
      * Groups stops (already in time order) by the local date of their start. Consecutive stops on one date share a
-     * group; a later stop on an earlier date (the date line) opens its own. Each group carries its Day number from
-     * the first date, the days with nothing planned before it, and the stays that cover its night but began earlier.
+     * group; a later stop on an earlier date (the date line) opens its own. Each group carries its local date, a Day
+     * number that follows the timeline (one more than the group before, plus the days with nothing planned between
+     * them, so never 0 and never repeated), those empty days, and the stays that cover its night but began earlier.
      *
      * @param list<array{id:int,kind:string,label:string,starts_at:int,start_zone:string,ends_at:?int,end_zone:string}> $legs
      */
     public static function days(array $legs): array
     {
         $days = [];
-        $first = null;
         $previous = null;
+        $number = 0;
         foreach ($legs as $leg) {
-            $date = self::local((int)$leg['starts_at'], $leg['start_zone'])['date'];
-            $first ??= $date;
+            $local = self::local((int)$leg['starts_at'], $leg['start_zone']);
+            $date = $local['date'];
             if ($previous === $date) {
                 $days[count($days) - 1]['legs'][] = $leg;
                 continue;
             }
-            $days[] = [
-                'date' => $date, 'day' => self::local((int)$leg['starts_at'], $leg['start_zone'])['day'],
-                'number' => self::between($first, $date) + 1,
-                'gap' => $previous === null ? 0 : max(0, self::between($previous, $date) - 1),
-                'staying' => [], 'legs' => [$leg],
-            ];
+            $gap = $previous === null ? 0 : max(0, self::between($previous, $date) - 1);
+            $number += 1 + $gap;
+            $days[] = ['date' => $date, 'day' => $local['day'], 'number' => $number, 'gap' => $gap, 'staying' => [], 'legs' => [$leg]];
             $previous = $date;
         }
         foreach ($days as &$day) {

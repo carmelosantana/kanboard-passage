@@ -163,7 +163,8 @@ final class PassageController extends BaseController
         $input = $this->fields(['title', 'note']);
         $errors = [];
         $ok = $model->change($project, $id, $operation, (int)$this->field('revision'), $input, $errors);
-        if (!$ok && $operation === 'edit' && $row && !isset($errors['missing']) && !isset($errors['form'])) {
+        // A refused edit keeps the typed values, as adding a stop does, while the trip can still show its form.
+        if (!$ok && $operation === 'edit' && !isset($errors['missing']) && ($model->row($project, $id)['status'] ?? '') === 'active') {
             $current = (int)$this->db->table('passage_trips')->eq('id', $id)->findOneColumn('revision');
             $this->show([], ['values' => $input, 'errors' => $errors, 'revision' => $current]);
             return;
@@ -227,7 +228,8 @@ final class PassageController extends BaseController
             $this->show([], [], $ok ? null : (string)reset($errors));
             return;
         }
-        if (!$ok && $operation === 'edit' && !isset($errors['missing']) && !isset($errors['form'])) {
+        if (!$ok && $operation === 'edit' && !isset($errors['missing'])
+            && ($this->passageTrips->row($project, $tripId)['status'] ?? '') === 'active') {
             $current = (int)$this->db->table('passage_segments')->eq('id', $id)->findOneColumn('revision');
             $this->leg(['values' => $input, 'errors' => $errors, 'revision' => $current]);
             return;

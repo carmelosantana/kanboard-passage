@@ -7,3 +7,6 @@
 - See what is still to book, mark a booking in one tap, or turn it into a task due at departure; a closed task settles it.
 - Edit stops, remove them with Undo, archive and delete trips.
 - Find trips from the Switchboard palette and read them through a personal Kanboard API token.
+- A booking task is linked only by the ID Kanboard returns or the stop's own reference; an interrupted creation asks
+  you to check the board and link the task by number.
+- Search matches accented capitals on every supported database, and times stay in a stop's zone after PHP renames it.

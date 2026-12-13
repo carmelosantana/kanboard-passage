@@ -17,6 +17,12 @@ final class Legs extends Base
     public const BOOKINGS = ['needed', 'booked', 'none'];
     public const ACTIONS = ['edit', 'remove', 'restore', 'booking', 'task', 'link', 'unlink'];
     public const MAX = 200;
+    /** Seconds after which a reserved reference with no task is taken to be from a request that never finished. */
+    public const ABANDONED_AFTER = 600;
+    private const IN_FLIGHT = 'Passage is still creating the task for this stop. Reload the page in a moment.';
+    private const NOT_CREATED = 'Kanboard did not create the task. Try again, or check the project settings.';
+    private const INTERRUPTED = 'Kanboard was interrupted while creating the task. Check the board: if the task is there,'
+        .' link it to this stop by its number; if not, use Create task again.';
     private const FIELDS = ['kind', 'title', 'origin', 'destination', 'starts_at', 'start_zone', 'ends_at', 'end_zone',
         'booking', 'note'];
 
@@ -128,14 +134,19 @@ final class Legs extends Base
         }
         $now = $trips->now();
         $suffix = DB_DRIVER === 'mysql' ? ' ON DUPLICATE KEY UPDATE id=id' : ' ON CONFLICT DO NOTHING';
-        $columns = [...self::FIELDS, 'trip_id', 'form_key', 'revision', 'created_by', 'created_at', 'updated_at'];
-        $values = [...array_values($fields), $tripId, $key, 1, $trips->me(), $now, $now];
+        $columns = [...self::FIELDS, 'search_text', 'trip_id', 'form_key', 'revision', 'created_by', 'created_at', 'updated_at'];
+        $values = [...array_values($fields), self::search($fields), $tripId, $key, 1, $trips->me(), $now, $now];
         $inserted = $trips->run('INSERT INTO passage_segments ('.implode(',', $columns).') VALUES ('
             .implode(',', array_fill(0, count($columns), '?')).')'.$suffix, $values)->rowCount() === 1;
         $duplicate = !$inserted;
         $trips->span($tripId);
         $trips->purge($tripId);
         return $find();
+    }
+
+    private static function search(array $fields): string
+    {
+        return Trips::fold($fields['title'], $fields['origin'], $fields['destination']);
     }
 
     /** Prefill for the next stop: it starts where the last stop in time ended. */
@@ -256,8 +267,14 @@ final class Legs extends Base
                     WHERE id=? AND trip_id=? AND (task_id IS NULL OR task_id<>?)', [$task, $now, $id, $tripId, $task]);
                 return true;
             case 'unlink':
+                if ($leg['task_id'] === null && $leg['task_ref'] !== null && !$this->linked($leg, $project)
+                    && !$this->abandoned((string)$leg['task_ref'])) {
+                    $errors['form'] = self::IN_FLIGHT;
+                    return false;
+                }
+                // Only what was read: a reference a create reserved meanwhile is left to that create.
                 $trips->run('UPDATE passage_segments SET task_id=NULL, task_ref=NULL, revision=revision+1, updated_at=?
-                    WHERE id=? AND trip_id=? AND (task_id IS NOT NULL OR task_ref IS NOT NULL)', [$now, $id, $tripId]);
+                    WHERE id=? AND trip_id=? AND (task_id IS NOT NULL OR task_ref=?)', [$now, $id, $tripId, (string)$leg['task_ref']]);
                 return true;
         }
         return false;
@@ -283,9 +300,9 @@ final class Legs extends Base
             return false;
         }
         $set = implode(', ', array_map(static fn ($c) => $c.'=?', self::FIELDS));
-        $ok = $trips->run("UPDATE passage_segments SET $set, revision=revision+1, updated_at=?
+        $ok = $trips->run("UPDATE passage_segments SET $set, search_text=?, revision=revision+1, updated_at=?
             WHERE id=? AND trip_id=? AND revision=? AND removed_at IS NULL",
-            [...array_values($fields), $trips->now(), $leg['id'], $trip['id'], $revision])->rowCount() === 1;
+            [...array_values($fields), self::search($fields), $trips->now(), $leg['id'], $trip['id'], $revision])->rowCount() === 1;
         if (!$ok) {
             $errors['stale'] = $stale;
             return false;
@@ -304,6 +321,20 @@ final class Legs extends Base
             $task = (int)$tasks()->eq('reference', $leg['task_ref'])->asc('id')->findOneColumn('id');
         }
         return $task;
+    }
+
+    /** A reference this many seconds old with no task came from a request that never finished. */
+    private function abandoned(string $reference): bool
+    {
+        return !preg_match('/^passage-(\d{10})-[0-9a-f]{32}$/D', $reference, $m)
+            || (int)$m[1] <= $this->trips()->now() - self::ABANDONED_AFTER;
+    }
+
+    /** Links a task while the stop still holds the reference it was created under, and drops the reference. */
+    private function link(int $leg, string $reference, int $task): bool
+    {
+        return $this->trips()->run('UPDATE passage_segments SET task_id=?, task_ref=NULL WHERE id=? AND task_ref=? AND task_id IS NULL',
+            [$task, $leg, $reference])->rowCount() === 1;
     }
 
     private static function markdown(string $text): string
@@ -328,26 +359,42 @@ final class Legs extends Base
     }
 
     /**
-     * Creates the stop's booking task after a guarded claim has stored a fresh reference, so listeners never run
-     * while Passage holds a row and a double submit cannot create two. The returned ID is trusted first, then the
-     * reference; when a listener threw after saving, a task this user just created here under the same title is
-     * linked instead, so a retry cannot add a second one.
+     * Creates the stop's booking task after a guarded claim has stored a fresh, timestamped reference, so listeners
+     * never run while Passage holds a row and a double submit cannot create two. Only the ID Kanboard returns and that
+     * reference identify the task; nothing else is guessed.
+     *
+     * - A reference with no task yet means another request is still creating it: this one waits. After
+     *   ABANDONED_AFTER seconds the reference is taken to be from a request that never finished and may be replaced.
+     * - No task found: the reference is released with a guarded update and the stop stays unlinked.
+     * - The stop was linked or unlinked meanwhile: the new task stays on the board, unlinked, and the message names it.
      */
     private function createTask(int $project, array $trip, array $leg, int $revision, array &$errors): bool
     {
         $trips = $this->trips();
-        if ($task = $this->linked($leg, $project)) {
-            $this->db->table('passage_segments')->eq('id', $leg['id'])->isNull('task_id')->update(['task_id' => $task]);
-            return true;
+        $settled = function (array $row) use ($project, &$errors): ?bool {
+            if ($task = $this->linked($row, $project)) {
+                if (!$row['task_id']) {
+                    $this->link((int)$row['id'], (string)$row['task_ref'], $task);
+                }
+                return true;
+            }
+            if ($row['task_ref'] !== null && !$this->abandoned((string)$row['task_ref'])) {
+                $errors['form'] = self::IN_FLIGHT;
+                return false;
+            }
+            return null;
+        };
+        if (($answer = $settled($leg)) !== null) {
+            return $answer;
         }
-        $reference = 'passage-'.bin2hex(random_bytes(16));
+        $reference = 'passage-'.$trips->now().'-'.bin2hex(random_bytes(16));
         $claimed = $trips->run('UPDATE passage_segments SET task_ref=?, task_id=NULL, revision=revision+1
-            WHERE id=? AND trip_id=? AND revision=? AND removed_at IS NULL', [$reference, $leg['id'], $trip['id'], $revision])
-            ->rowCount() === 1;
+            WHERE id=? AND trip_id=? AND revision=? AND removed_at IS NULL AND (task_ref IS NULL OR task_ref=?)',
+            [$reference, $leg['id'], $trip['id'], $revision, (string)$leg['task_ref']])->rowCount() === 1;
         if (!$claimed) {
             $fresh = $this->db->table('passage_segments')->eq('id', $leg['id'])->findOne();
-            if ($fresh && $this->linked($fresh, $project)) {
-                return true;
+            if ($fresh && ($answer = $settled($fresh)) !== null) {
+                return $answer;
             }
             $errors['stale'] = Trips::STALE.' The page shows the saved version.';
             return false;
@@ -374,15 +421,19 @@ final class Legs extends Base
         if (!$task) {
             $task = (int)$tasks()->eq('reference', $reference)->asc('id')->findOneColumn('id');
         }
-        if (!$task && $failed) {
-            $task = (int)$tasks()->gt('id', $before)->eq('title', $values['title'])->eq('creator_id', $me)
-                ->asc('id')->findOneColumn('id');
+        if (!$task) {
+            $trips->run('UPDATE passage_segments SET task_ref=NULL WHERE id=? AND task_ref=? AND task_id IS NULL',
+                [$leg['id'], $reference]);
+            $errors['form'] = $failed ? self::INTERRUPTED : self::NOT_CREATED;
+            return false;
         }
-        if ($task) {
-            $this->db->table('passage_segments')->eq('id', $leg['id'])->eq('task_ref', $reference)->update(['task_id' => $task]);
+        if ($this->link((int)$leg['id'], $reference, $task)
+            || (int)$this->db->table('passage_segments')->eq('id', $leg['id'])->findOneColumn('task_id') === $task) {
             return true;
         }
-        $errors['form'] = 'Kanboard did not create the task. Try again, or check the project settings.';
+        $this->logger->warning('Passage left task #'.$task.' unlinked: its stop changed while it was created');
+        $errors['form'] = 'Kanboard created task #'.$task.', but this stop was linked or unlinked meanwhile. Task #'.$task
+            .' stays on the board; delete it if it is a duplicate.';
         return false;
     }
 }

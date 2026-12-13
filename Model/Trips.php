@@ -113,6 +113,25 @@ final class Trips extends Base
         return !mb_check_encoding($text, 'UTF-8') || preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', $text) === 1;
     }
 
+    /** Lowercase search text of a trip's title or a stop's label and places, one field per line. */
+    public static function fold(string ...$fields): string
+    {
+        return mb_strtolower(implode("\n", $fields), 'UTF-8');
+    }
+
+    /** Fills the search text of every trip and stop; the schema upgrade runs it once. */
+    public static function reindex(PDO $pdo): void
+    {
+        $trip = $pdo->prepare('UPDATE passage_trips SET search_text=? WHERE id=?');
+        foreach ($pdo->query('SELECT id,title FROM passage_trips')->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $trip->execute([self::fold((string)$r['title']), $r['id']]);
+        }
+        $stop = $pdo->prepare('UPDATE passage_segments SET search_text=? WHERE id=?');
+        foreach ($pdo->query('SELECT id,title,origin,destination FROM passage_segments')->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $stop->execute([self::fold((string)$r['title'], (string)$r['origin'], (string)$r['destination']), $r['id']]);
+        }
+    }
+
     /** Validated title and note, or null with field errors. */
     private function details(array $input, array &$errors): ?array
     {
@@ -161,8 +180,9 @@ final class Trips extends Base
             return 0;
         }
         $suffix = DB_DRIVER === 'mysql' ? ' ON DUPLICATE KEY UPDATE id=id' : ' ON CONFLICT DO NOTHING';
-        $inserted = $this->run('INSERT INTO passage_trips (project_id,created_by,title,note,status,form_key,revision,created_at)
-            VALUES (?,?,?,?,?,?,1,?)'.$suffix, [$project, $this->me(), ...$fields, 'active', $key, $this->now()])->rowCount() === 1;
+        $inserted = $this->run('INSERT INTO passage_trips (project_id,created_by,title,note,status,form_key,revision,created_at,search_text)
+            VALUES (?,?,?,?,?,?,1,?,?)'.$suffix, [$project, $this->me(), ...$fields, 'active', $key, $this->now(), self::fold($fields[0])])
+            ->rowCount() === 1;
         $duplicate = !$inserted;
         return $find();
     }
@@ -375,8 +395,9 @@ final class Trips extends Base
                     $errors['stale'] = self::STALE.' Your changes are still in the form. Save again to apply them.';
                     return false;
                 }
-                if ($this->run("UPDATE passage_trips SET title=?, note=?, revision=revision+1
-                    WHERE id=? AND project_id=? AND revision=? AND status='active'", [...$fields, $id, $project, $revision])->rowCount() === 1) {
+                if ($this->run("UPDATE passage_trips SET title=?, note=?, search_text=?, revision=revision+1
+                    WHERE id=? AND project_id=? AND revision=? AND status='active'",
+                    [...$fields, self::fold($fields[0]), $id, $project, $revision])->rowCount() === 1) {
                     return true;
                 }
                 $errors['stale'] = self::STALE.' Your changes are still in the form. Save again to apply them.';
@@ -422,8 +443,9 @@ final class Trips extends Base
     public function search(string $term, ?string $cursor, int $limit): array
     {
         $projects = $this->projects();
-        $term = mb_strtolower(trim($term));
-        if (!$projects || $limit < 1 || $term === '' || mb_strlen($term) > 120) {
+        $term = self::fold(trim($term));
+        if (!$projects || $limit < 1 || $term === '' || mb_strlen($term) > 120 || self::unclean($term)
+            || preg_match('/[\r\n\t]/', $term)) {
             return ['entries' => [], 'cursor' => null];
         }
         $limit = min(self::PAGE_SIZE, $limit);
@@ -431,10 +453,9 @@ final class Trips extends Base
         $ids = self::ids(array_keys($projects));
         $pattern = '%'.strtr($term, ['!' => '!!', '%' => '!%', '_' => '!_']).'%';
         $rows = $this->run("SELECT t.id,t.title,t.project_id,t.status FROM passage_trips t
-            WHERE t.project_id IN ($ids) AND (LOWER(t.title) LIKE ? ESCAPE '!' OR EXISTS (SELECT 1 FROM passage_segments s
-                WHERE s.trip_id=t.id AND s.removed_at IS NULL AND (LOWER(s.title) LIKE ? ESCAPE '!'
-                OR LOWER(s.origin) LIKE ? ESCAPE '!' OR LOWER(s.destination) LIKE ? ESCAPE '!')))
-            ORDER BY t.id DESC LIMIT ".($limit + 1)." OFFSET $offset", array_fill(0, 4, $pattern))->fetchAll(PDO::FETCH_ASSOC);
+            WHERE t.project_id IN ($ids) AND (t.search_text LIKE ? ESCAPE '!' OR EXISTS (SELECT 1 FROM passage_segments s
+                WHERE s.trip_id=t.id AND s.removed_at IS NULL AND s.search_text LIKE ? ESCAPE '!'))
+            ORDER BY t.id DESC LIMIT ".($limit + 1)." OFFSET $offset", [$pattern, $pattern])->fetchAll(PDO::FETCH_ASSOC);
         $entries = [];
         foreach (array_slice($rows, 0, $limit) as $row) {
             $entries[] = [

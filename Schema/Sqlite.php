@@ -1,7 +1,7 @@
 <?php
 namespace Kanboard\Plugin\Passage\Schema;
 
-const VERSION = 1;
+const VERSION = 2;
 
 function version_1(\PDO $pdo): void
 {
@@ -49,4 +49,12 @@ function version_1(\PDO $pdo): void
         FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
     )');
     $pdo->exec('CREATE INDEX passage_segment_order ON passage_segments (trip_id, starts_at)');
+}
+
+/** Case-folded text for search, filled in PHP because SQLite's LOWER() only folds ASCII. */
+function version_2(\PDO $pdo): void
+{
+    $pdo->exec("ALTER TABLE passage_trips ADD COLUMN search_text VARCHAR(500) NOT NULL DEFAULT ''");
+    $pdo->exec("ALTER TABLE passage_segments ADD COLUMN search_text VARCHAR(1000) NOT NULL DEFAULT ''");
+    \Kanboard\Plugin\Passage\Model\Trips::reindex($pdo);
 }

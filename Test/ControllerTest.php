@@ -295,6 +295,31 @@ final class ControllerTest extends Base
         self::assertSame(0, $this->container['db']->table('passage_trips')->count());
     }
 
+    public function testEditsRefusedForTheWholeFormKeepTheTypedValues(): void
+    {
+        $trip = $this->trip();
+        $leg = $this->leg($trip);
+        [$body, $location] = $this->call('updateLeg', ['trip_id' => $trip, 'leg_id' => $leg],
+            ['operation' => 'edit', 'revision' => 1, 'title' => 'Typed label', 'note' => "bell\x07"] + self::FLIGHT);
+        self::assertNull($location, 'the edit page is drawn again');
+        self::assertStringContainsString('unsupported characters', $body);
+        self::assertStringContainsString('value="Typed label"', $body);
+        self::assertSame('TP 201', $this->row('passage_segments', $leg)['title']);
+
+        [$body, $location] = $this->call('updateTrip', ['trip_id' => $trip],
+            ['operation' => 'edit', 'revision' => 1, 'title' => 'Typed trip', 'note' => "bell\x07"]);
+        self::assertNull($location);
+        self::assertStringContainsString('unsupported characters', $body);
+        self::assertStringContainsString('value="Typed trip"', $body);
+        self::assertSame('Atlantic summer', $this->row('passage_trips', $trip)['title']);
+
+        // An archived trip cannot show the forms, so the refusal comes back as a message.
+        $this->trips->change($this->p, $trip, 'archive', 0);
+        [, $location] = $this->call('updateTrip', ['trip_id' => $trip],
+            ['operation' => 'edit', 'revision' => 2, 'title' => 'Typed trip', 'note' => '']);
+        self::assertNotNull($location);
+    }
+
     private function tripRow(int $trip): int
     {
         return (int)$this->row('passage_trips', $trip)['revision'];

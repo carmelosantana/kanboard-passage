@@ -41,6 +41,39 @@ final class ClockTest extends TestCase
         // Clocks going back repeat 01:00–02:00 in Lisbon; people mean the first one.
         self::assertSame(self::utc('2031-10-26 00:30'), Clock::instant('2031-10-26', '01:30', 'Europe/Lisbon', $error));
         self::assertSame(self::utc('2031-11-02 05:30'), Clock::instant('2031-11-02', '01:30', 'America/New_York', $error));
+        // Troll goes from +02 to +00: 01:00–03:00 happens twice, two hours apart.
+        self::assertSame(self::utc('2031-10-25 23:30'), Clock::instant('2031-10-26', '01:30', 'Antarctica/Troll', $error));
+        self::assertSame(self::utc('2031-10-26 00:30'), Clock::instant('2031-10-26', '02:30', 'Antarctica/Troll', $error));
+        // Lord Howe goes back half an hour.
+        self::assertSame(self::utc('2031-04-05 14:45'), Clock::instant('2031-04-06', '01:45', 'Australia/Lord_Howe', $error));
+    }
+
+    /** A zone PHP can still load but no longer lists, such as a renamed city. */
+    public static function renamedZone(): string
+    {
+        $listed = \DateTimeZone::listIdentifiers();
+        foreach (['Europe/Kiev', 'America/Montreal', 'Asia/Istanbul'] as $name) {
+            try {
+                new \DateTimeZone($name);
+            } catch (\Exception) {
+                continue;
+            }
+            if (!in_array($name, $listed, true)) {
+                return $name;
+            }
+        }
+        self::markTestSkipped('No renamed zone in this time zone database.');
+    }
+
+    public function testStoredZonesThatAreNoLongerListedStillDisplayAndValidate(): void
+    {
+        $zone = self::renamedZone();
+        self::assertSame($zone, Clock::zone($zone)->getName(), 'shown in its own zone, not UTC');
+        self::assertNotSame('UTC', Clock::local(self::utc('2031-07-14 12:00'), $zone)['abbr']);
+        self::assertSame($zone, Clock::zoneName(strtolower($zone)), 'an edited stop keeps its zone');
+        self::assertNotContains($zone, Clock::zones(), 'the zone list offers current names only');
+        self::assertSame('UTC', Clock::zone('Mars/Olympus')->getName());
+        self::assertSame('UTC', Clock::zone('')->getName());
     }
 
     public function testSpansMustMoveForwardAndStayShort(): void
@@ -93,12 +126,23 @@ final class ClockTest extends TestCase
         ];
         $days = Clock::days($legs);
         self::assertSame(['2031-07-14', '2031-07-16', '2031-07-17', '2031-07-20', '2031-07-19'], array_column($days, 'date'));
-        self::assertSame([1, 3, 4, 7, 6], array_column($days, 'number'));
+        // Numbers follow the timeline: an earlier local date after the date line takes the next number.
+        self::assertSame([1, 3, 4, 7, 8], array_column($days, 'number'));
         self::assertSame([0, 1, 0, 2, 0], array_column($days, 'gap'));
         self::assertSame([[1, 2], [3], [4], [5], [6]], array_map(static fn ($d) => array_column($d['legs'], 'id'), $days));
         // The stay covers the night of the 15th and 16th, not its check-in or check-out day.
         self::assertSame([[], ['Harbor Inn'], [], [], []], array_column($days, 'staying'));
         self::assertSame('Wed 16 Jul 2031', $days[1]['day']);
         self::assertSame([], Clock::days([]));
+
+        // Tokyo in the morning, then Honolulu the evening before and the next morning: no Day 0, no repeats.
+        $days = Clock::days([
+            $leg(1, 'activity', 'Tokyo', '2031-07-14 09:00', 'Asia/Tokyo'),
+            $leg(2, 'activity', 'Honolulu', '2031-07-13 20:00', 'Pacific/Honolulu'),
+            $leg(3, 'activity', 'Honolulu again', '2031-07-14 10:00', 'Pacific/Honolulu'),
+        ]);
+        self::assertSame(['2031-07-14', '2031-07-13', '2031-07-14'], array_column($days, 'date'));
+        self::assertSame([1, 2, 3], array_column($days, 'number'));
+        self::assertSame(['Mon 14 Jul 2031', 'Sun 13 Jul 2031', 'Mon 14 Jul 2031'], array_column($days, 'day'));
     }
 }

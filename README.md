@@ -78,8 +78,12 @@ procedures. Unknown ids and trips you cannot open get the same access error.
 - Times show in the zone where they happen, not converted to the reader's zone.
 - A booking mark never closes or reopens the linked task; only closing the task settles a booking through it.
 - A trip holds up to 200 stops. The trip list pages by offset.
-- When a listener throws after Kanboard saved the task under a rewritten reference, Passage links the newest task this
-  user just created in the project with the same title.
+- When a listener throws after Kanboard saved the task under a rewritten reference, Passage cannot tell which task
+  it was. The stop stays unlinked and the message asks you to check the board and link the task by its number.
+- While one request is creating a stop's task, a second **Create task** or **Unlink task** waits. If that request
+  never finished, the stop accepts a new **Create task** after ten minutes.
+- Historical clock changes larger than two hours (Casey 2010, Vostok 1994) resolve a repeated wall time to the
+  later instant.
 
 ## Tests
 
