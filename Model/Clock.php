@@ -109,6 +109,26 @@ final class Clock
         return gmdate('Y-m-d\TH:i:s\Z', $ts);
     }
 
+    /** A local date (Y-m-d) in a display format. */
+    public static function dateLabel(?string $date, string $format = 'D j M Y'): string
+    {
+        $at = $date ? DateTimeImmutable::createFromFormat('!Y-m-d', $date, new DateTimeZone('UTC')) : false;
+        return $at ? $at->format($format) : '';
+    }
+
+    /** "Mon 14 Jul – Thu 17 Jul 2031", one day alone, or '' without dates. */
+    public static function range(?string $first, ?string $last): string
+    {
+        if (!$first) {
+            return '';
+        }
+        if (!$last || $last === $first) {
+            return self::dateLabel($first);
+        }
+        $sameYear = substr($first, 0, 4) === substr($last, 0, 4);
+        return self::dateLabel($first, $sameYear ? 'D j M' : 'D j M Y').' – '.self::dateLabel($last);
+    }
+
     /** Calendar days between two local dates (Y-m-d). */
     public static function between(string $from, string $to): int
     {
