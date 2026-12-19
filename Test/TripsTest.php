@@ -21,9 +21,9 @@ final class TripsTest extends Base
     {
         $meta = json_decode(file_get_contents(__DIR__.'/../plugin.json'), true);
         self::assertSame($meta['version'], (new Plugin($this->container))->getPluginVersion());
-        self::assertSame('0.1.0', $meta['version']);
-        self::assertSame(['Harbor', 'Switchboard'], array_column($meta['recommends'], 'plugin'));
-        self::assertSame(['2.8.0', '1.4.0'], array_column($meta['recommends'], 'min_version'));
+        self::assertSame('0.2.0', $meta['version']);
+        self::assertSame(['Harbor', 'Switchboard', 'McpServer'], array_column($meta['recommends'], 'plugin'));
+        self::assertSame(['2.8.0', '1.4.0', '0.7.0'], array_column($meta['recommends'], 'min_version'));
         self::assertSame([], $meta['requires']);
     }
 
