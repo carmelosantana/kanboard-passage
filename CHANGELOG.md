@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.0 — 2026-12-19
 
 - Agents can read trips, plan them, add and edit stops, mark bookings and create booking tasks over MCP with
   `passage_read` and `passage_write`. Needs McpServer 0.7.0.
