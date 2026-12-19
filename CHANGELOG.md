@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Replaying an upgrade skips existing search columns and avoids rebuilding the search text.
+
 ## 0.1.0 — 2026-12-13
 
 - Plan trips in a project and add flights, trains, stays and plans, each at the local time and time zone where it happens.
