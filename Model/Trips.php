@@ -322,7 +322,8 @@ final class Trips extends Base
     }
 
     /** A page of trips in one list. */
-    public function page(int $project, string $status = 'upcoming', int $offset = 0, ?bool &$more = null): array
+    public function page(int $project, string $status = 'upcoming', int $offset = 0, ?bool &$more = null,
+        int $size = self::PAGE_SIZE): array
     {
         $more = false;
         if (!in_array($status, self::STATUSES, true) || $offset < 0 || !$this->allowed($project, 'view')) {
@@ -335,8 +336,8 @@ final class Trips extends Base
             'archived' => ["status='archived'", 'id DESC', []],
         };
         $rows = $this->run("SELECT id,title,status,starts_at,ends_at FROM passage_trips WHERE project_id=? AND $where
-            ORDER BY $order LIMIT ".(self::PAGE_SIZE + 1).' OFFSET '.$offset, [$project, ...$args])->fetchAll(PDO::FETCH_ASSOC);
-        if (count($rows) > self::PAGE_SIZE) {
+            ORDER BY $order LIMIT ".($size + 1).' OFFSET '.$offset, [$project, ...$args])->fetchAll(PDO::FETCH_ASSOC);
+        if (count($rows) > $size) {
             $more = true;
             array_pop($rows);
         }
